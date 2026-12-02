@@ -1,0 +1,6 @@
+workspace/
+__pycache__/
+*.pt
+*.onnx
+!logs/eval/*/policy.onnx
+MUJOCO_LOG.TXT

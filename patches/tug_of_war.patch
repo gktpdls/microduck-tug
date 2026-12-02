@@ -1,0 +1,809 @@
+diff --git a/src/microduck_challenges/tug_of_war/challenge.toml b/src/microduck_challenges/tug_of_war/challenge.toml
+index 6c3f2e0..52b5f5c 100644
+--- a/src/microduck_challenges/tug_of_war/challenge.toml
++++ b/src/microduck_challenges/tug_of_war/challenge.toml
+@@ -15,19 +15,19 @@ seed           = 1
+ 
+ [params.pull_reward]
+ label = "Win ground"
+-value = 2.0
++value = 4.0
+ min   = 0.5
+ max   = 5.0
+ 
+ [params.back_reward]
+ label = "Walk backwards"
+-value = 3.0
++value = 1.0
+ min   = 0.0
+ max   = 4.0
+ 
+ [params.upright_reward]
+ label = "Keep the trunk level"
+-value = 1.0
++value = 0.3
+ min   = 0.0
+ max   = 4.0
+ 
+diff --git a/src/microduck_challenges/tug_of_war/env.py b/src/microduck_challenges/tug_of_war/env.py
+index 4815b2f..1e6a930 100644
+--- a/src/microduck_challenges/tug_of_war/env.py
++++ b/src/microduck_challenges/tug_of_war/env.py
+@@ -141,17 +141,24 @@ from mjlab_microduck.robot.microduck_constants import MICRODUCK_STANDUP_ROBOT_CF
+ from mjlab_microduck.tasks import mdp as microduck_mdp
+ from mjlab_microduck.tasks.symmetry import PpoWithSymmetryCfg
+ 
+-from .opponent import OpponentActionCfg
++from .opponent import LOGS, REFERENCE, OpponentActionCfg
+ from .rewards import (
+     FEET,
+     HEAD,
+     MIDDLE,
+     NECK,
+     STRING,
+-    ArenaFall,
+     Down,
++    ForwardFall,
+     MarkerGround,
+     ended_by,
++    marker_hold,
++    marker_verdict,
++    over_lean,
++    time_left,
++    opponent_id,
++    track_backwards_at_least,
++    won_fast,
+     marker_x,
+     opponent_state,
+     pit_margin,
+@@ -168,6 +175,7 @@ COMMAND = (COMMAND_VX,) + (0.0,) * 12                      # [command], the 13 n
+ BOUT_S, SETTLE_S = 45.0, 0.5
+ JOINT_PERTURBATION_RAD, YAW_PERTURBATION_DEG = 0.01, 2.0
+ FALL_GRAVITY_Z, FALL_HOLD_S = -0.5, 0.3                    # [termination]: TRAINING ONLY here (D9)
++FLIP_GRAVITY_Z = 0.35                                      # P: lying back counts as down only past ~110 deg (ForwardFall)
+ WALL_THICKNESS_M, PLATFORM_OVERRUN_M = 0.05, 20.0           # arena/course.py
+ STRING_OFFSET = (0.026, 0.0145, 0.0324215)                 # string_offset("legs")
+ PIT_DROP_M = 0.05                                          # arena/tug.py
+@@ -190,6 +198,137 @@ TILE_M = 2.0  # the longest a course tile is along x or y (D18)
+ BODY_GROUND = "body_ground_contact"  # the learner's bodies but its feet on the course (D22)
+ 
+ ROBOT = "robot/"  # the prefix mjlab attaches the learner entity under
++# League training: the opponent drawn per episode from the reference (the duck the Arena rates
++# against) and a sparring partner, the network inside lphatnguyen/microduck-tug-of-war-v0 (its
++# lookup table stripped), which yanks the reference in within 0.7 s upright (2026-11-04).
++# leagueC (reference 0.3, sparring 0.7) collapsed by 100: yanked in every episode, the learner lay
++# low and forgot the pull (-24.2 cm). D: the reference alone, to learn the yank with won_fast first.
++# E: the sparring partner in one episode of five, a yanker met without being drowned by it. E rose to
++# 91.8 cm at 200 and fell to 12.1 at 300, lying low; D held 143 to 140 but never sped up (won_fast
++# at tau 1 s paid +5 for a 3 s pit). F: the reference alone, won_fast at tau 3 s and weight 300.
++SPARRING = LOGS / "rivals" / "top2_mlp" / "policy.onnx"
++# marker_ground's m/s and weight: H 0.3 and I 1.0 at the knob's 4.0 paid a slow pull 4 to 15 times
++# less, and both stood still (21.2 and 3.5 cm at 100). J keeps F's; K pays for speed at 0.3 m/s with the
++# weight raised so a 5 cm/s pull pays as at F's (16 x tanh(1/6) = 2.6, against 4 x tanh(1) = 3.0).
++MARKER_SCALE = 1.0
++MARKER_WEIGHT = 50.0  # None: the pull_reward knob
++# L, for the weekly cup: K3-100 yanks the reference in at ~1 s, but lost 0-8 in cup-like bouts to five
++# distinct leading networks (2026-11-05). Each is a sparring partner here, weights never copied: the
++# networks inside the public entries of lphatnguyen (= HlibPlakhtii's and jrubiosainz's), Unique007,
++# rumezhak, greecree and RSanchez996, their lookup tables stripped. Half the episodes keep the reference.
++RIVALS = LOGS / "rivals"
++# L collapsed by 40: yanked in within 1 s by the leaders half the time, the learner fell in 75-82
++# episodes a step and stopped beating even the reference. L2: self-play first, against our own
++# past yankers (K-100, K2-100, K3-100, each pitting at ~1 s), the reference kept for the yank.
++EVAL = LOGS / "eval"
++# L2 peaked at 100 (152.2 cm, the leaders' network beaten 5-1) and fell over from 140; K3 kept on,
++# its rating peaking at 400 (153.8 cm) and its cup-like record at 700 (19-10-1 against the five
++# leaders), falling back and holding the string. L3, for the cup: from K3-700 against our four best
++# and the two leaders it still loses to, rumezhak (0-6) above all.
++OPPONENT_POOL = (
++    (REFERENCE, 0.3),
++    (EVAL / "leagueK3_400" / "policy.onnx", 0.14),
++    (EVAL / "leagueK3_500" / "policy.onnx", 0.14),
++    (EVAL / "leagueK3_700" / "policy.onnx", 0.14),
++    (EVAL / "leagueL2_100" / "policy.onnx", 0.14),
++    (RIVALS / "rumezhak" / "policy.onnx", 0.1),
++    (RIVALS / "greecree" / "policy.onnx", 0.04),
++)
++# K4, for the rating: from K3-400 against the reference alone, marker_ground gated to an upright trunk.
++OPPONENT_POOL = ((REFERENCE, 1.0),)
++MARKER_MAX_TILT_DEG = 45.0
++# K4 sank to 35.0 cm at 500 and came back: 147.3 cm at 800, 40 of 50 new-seed bouts against the five
++# leaders, no resets, beaten only by greecree (2-8), who holds the string ~20 s and outlasts us.
++# N, for the cup: from K4-800 against the reference, itself and greecree's network.
++GREECREE_SHARE = 0.2
++OPPONENT_POOL = (
++    (REFERENCE, 0.9 - GREECREE_SHARE),
++    (EVAL / "leagueK4_800" / "policy.onnx", 0.1),
++    (RIVALS / "greecree" / "policy.onnx", GREECREE_SHARE),
++)
++# N2-200: 154.4 cm, greecree 6-4 by holding on to the 45 s limit, but its opening yank went soft
++# (3-23 cm in 0.3 s, K4-800 16-25) and rumezhak, who falls only to a hard yank, went 9-1 -> 7-3.
++# N3: from N2-200 against greecree (hold) and rumezhak (yank) both.
++OPPONENT_POOL = (
++    (REFERENCE, 0.6),
++    (EVAL / "leagueN2_200" / "policy.onnx", 0.1),
++    (RIVALS / "greecree" / "policy.onnx", 0.2),
++    (RIVALS / "rumezhak" / "policy.onnx", 0.1),
++)
++# P, for cup 2 (2026-11-11): N3-400 won its cup-1 group and lost the quarter-final to witcheer (1.2 s pit, a reset,
++# a 45 s marker). On 30 new-seed bouts against each of the 35 cup-2 entrants it beats 22 by 27-3 or better and loses
++# to two styles: the cup-1 winner azukiq's network and its five near copies (greecree, HlibPlakhtii, jrubiosainz,
++# rumezhak, GinDuck: 0-29), lying back ~70 deg within 0.3 s and dragging N3-400 over the pit in ~1 s; and anchors
++# that hold the marker to the 45 s limit (witcheer 5-22, Unique007 12-15, AndoShy 12-18, juicenv 13-17, BabyClaw
++# 17-13). The fall termination ended every lying-back episode and marker_ground's 45 deg gate refused its ground:
++# both now allow the back lean (ForwardFall, MARKER_MAX_TILT_DEG None), the time limit's marker pays
++# (marker_verdict), and the opponent is drawn by PFSP from one of each style, a puller or two, the reference
++# and N3-400 itself, their lookup tables stripped (logs/rivals/cup2_net), weights never copied.
++CUP2 = RIVALS / "cup2_net"
++MARKER_MAX_TILT_DEG = None
++# P3, for cup 3 (2026-11-17): the same styles, each player's latest entry (logs/rivals/cup3_net). N3-400 against
++# the 35 cup-3 entrants, 30 bouts each: 71 %. The lying-back family grew to five (azukiq, greecree, GinDuck,
++# HlibPlakhtii and suraj-phanindra's new hc7: 2-147); lphatnguyen's v2, the same network as jrubiosainz's new
++# entry, 10-20; witcheer 7-22, BabyClaw 9-19, AndoShy 10-20, juicenv 12-18.
++CUP3 = RIVALS / "cup3_net"
++# P5: P4b resumed at 1000 (cup sim 22.7 %, 2nd; lphatnguyen 30-0) against the same pool in the same order (the
++# critic's opponent_id), only the weights moved to what still beats it: juicenv 0-30 (bows forward and holds the
++# marker), the lying-back family 27-40 %. lphatnguyen kept at 2 so the yank it learned to beat stays drilled.
++P5_WEIGHTS = {"juicenv": 4.0, "GinDuck": 2.5, "HlibPlakhtii": 2.5, "azukiq": 2.0, "greecree": 2.0,
++              "suraj-phanindra": 2.0, "lphatnguyen": 2.0}
++OPPONENT_POOL = (
++    (REFERENCE, 1.0),
++    (EVAL / "leagueN3_400" / "policy.onnx", 1.0),
++    # P4: the whole field, not only the styles that beat N3-400 (the goal: at least an even score against anyone,
++    # so no beaten style may be forgotten). PFSP keeps the hard ones most drawn; one of each exact copy
++    # (jrubiosainz is lphatnguyen's network, SccHy a1rb4Ck's); littlebeanhp's lookup tables do not strip (28-2).
++    *((CUP3 / f"{name}.onnx", P5_WEIGHTS.get(name, 1.0)) for name in sorted(
++        p.stem for p in CUP3.glob("*.onnx") if p.stem not in ("jrubiosainz", "SccHy"))),
++)
++PFSP_FLOOR = 0.15  # an opponent beaten every time is still drawn at 0.15 of its weight
++# P6: P5 resumed at 1400 (cup sim 45 %, 1st; unseen 71 %), for what a NEW entry may bring. The cup-2 entries of the
++# eight players who changed for cup 3, never in the pool, beat P4b more than the field does (65 % vs 88 %: old
++# azukiq 6-22, rumezhak 12-17), so variants of a style are drilled, and our own past selves (P4b-999, P5-1400) so a
++# counter to us is met first. Appended AFTER the P5 pool: the critic's opponent_id keeps its first 35 columns
++# (scripts/grow_critic.py pads the checkpoint's critic for the new ones). juicenv (still 2-28) from 4 to 6.
++UNSEEN_CUP2 = ("azukiq", "BabyClaw", "DenRakEiw", "GinDuck", "jrubiosainz", "lphatnguyen", "rumezhak",
++               "YellowDuckSweater")
++OPPONENT_POOL = (
++    *((path, 6.0 if path == CUP3 / "juicenv.onnx" else weight) for path, weight in OPPONENT_POOL),
++    *((CUP2 / f"{name}.onnx", 1.0) for name in UNSEEN_CUP2),
++    (EVAL / "leagueP4b_999" / "policy.onnx", 1.0),
++    (EVAL / "leagueP5_1400" / "policy.onnx", 1.0),
++)
++# Report experiments (E1): TUG_POOL picks how opponents are drawn. "pfsp" (default, P4 as committed), "uniform" (the
++# same pool by its weights alone, no PFSP) or "reference" (the reference duck alone, the recipe as shipped).
++_POOL_MODE = __import__("os").environ.get("TUG_POOL", "pfsp")
++# P8 (TUG_POOL=p8): for opponents never met. After the P7 pool (its 43 first, the critic's opponent_id), every
++# leaderboard entry before 2026-11-17 08:00 with a network of its own, our past checkpoints, weight-space blends
++# of two entries and random-posture ducks (listed in logs/rivals/p8_pool.json), each bout's
++# opponent varied 70 % of the time (OpponentActionCfg.perturb_*). Entries from the cutoff on are the held-out test.
++OPPONENT_PERTURB_PROB, OPPONENT_PERTURB_FROM = 0.0, 0
++# P9 (TUG_POOL=p9): P8's pool, but it lost the lying-back family (cup sim 62 % -> 12-28 %): the real field (the 43
++# first, weight 55 of 142) had dropped to 39 % of the draws, and every bout's observations were scaled, so the
++# family never played as entered. Its 43 weighted x4 (72 % of the draws) and never varied; only P8's extras are.
++_P9 = _POOL_MODE == "p9"
++if _P9:
++    OPPONENT_POOL = tuple((spec, 4.0 * weight) for spec, weight in OPPONENT_POOL)
++    OPPONENT_PERTURB_FROM, _POOL_MODE = len(OPPONENT_POOL), "p8"
++if _POOL_MODE == "p8":
++    import json as _json
++    _ROOT = LOGS.parent
++    OPPONENT_POOL = (*OPPONENT_POOL, *(
++        (_ROOT / e["path"] if "path" in e else ("graph", _ROOT / e["graph"]) if "graph" in e else
++         ("mix", _ROOT / e["mix"][0], _ROOT / e["mix"][1], e["mix"][2]) if "mix" in e else ("random", e["random"]),
++         e["weight"]) for e in _json.loads((LOGS / "rivals" / "p8_pool.json").read_text())))
++    OPPONENT_PERTURB_PROB = 0.7
++    _POOL_MODE = "pfsp"
++if _POOL_MODE == "uniform":
++    PFSP_FLOOR = None
++elif _POOL_MODE == "reference":
++    OPPONENT_POOL, PFSP_FLOOR = ((REFERENCE, 1.0),), None
++elif _POOL_MODE != "pfsp":
++    raise ValueError(f"TUG_POOL={_POOL_MODE!r}: pfsp, uniform, reference, p8 or p9")
+ OPPONENT = "opponent/"  # and the opponent's
+ 
+ # The opponent: the standup robot on the Arena's servos (D16), its battery VIN_NOMINAL with
+@@ -450,6 +589,47 @@ def heading_error(env: ManagerBasedRlEnv) -> torch.Tensor:
+     return torch.atan2(torch.sin(error), torch.cos(error)).unsqueeze(-1)
+ 
+ 
++
++def blown_up(env, asset_cfg: SceneEntityCfg, max_joint_vel: float = 100.0, max_ang_vel: float = 100.0,
++             max_lin_vel: float = 20.0) -> torch.Tensor:
++    """A world diverging before it turns NaN: any joint, or the trunk, spinning or flying far past what a duck can."""
++    data = env.scene[asset_cfg.name].data
++    jv = data.joint_vel.abs().amax(dim=1)
++    av = data.root_link_ang_vel_w.norm(dim=1)
++    lv = data.root_link_lin_vel_w.norm(dim=1)
++    bad = (jv > max_joint_vel) | (av > max_ang_vel) | (lv > max_lin_vel)
++    return bad | ~torch.isfinite(jv + av + lv)
++
++
++def _zero_blown_up_rewards() -> None:
++    """The step a world is caught blowing up pays nothing (terminations are computed before rewards): its reward
++    is zeroed and taken back out of the per-term episode sums, so neither PPO nor the logs see -1e4 spikes."""
++    from mjlab.managers.reward_manager import RewardManager
++
++    if getattr(RewardManager.compute, "_tug_blown_up", False):
++        return
++    inner = RewardManager.compute
++
++    def compute(self, dt: float) -> torch.Tensor:
++        out = inner(self, dt)
++        tm = getattr(self._env, "termination_manager", None)
++        if tm is None or "blown_up" not in tm.active_terms:
++            return out
++        mask = tm.get_term("blown_up") | tm.get_term("opponent_blown_up")
++        if mask.any():
++            scale = dt if self._scale_by_dt else 1.0
++            for k, name in enumerate(self._term_names):
++                self._episode_sums[name][mask] -= self._step_reward[mask, k] * scale
++            self._step_reward[mask] = 0.0
++            out[mask] = 0.0
++        return out
++
++    compute._tug_blown_up = True
++    RewardManager.compute = compute
++
++
++_zero_blown_up_rewards()
++
+ def make_env_cfg(
+     play: bool = False,
+ ) -> ManagerBasedRlEnvCfg:
+@@ -557,7 +737,9 @@ def make_env_cfg(
+     joint_pos_action.scale = 1.0
+     # The opponent, the reference duck frozen (D16), on the event's command. After
+     # joint_pos: its agent dimension is 0, so the learner's 14 numbers are the action.
+-    cfg.actions["opponent"] = OpponentActionCfg(command=COMMAND)
++    cfg.actions["opponent"] = OpponentActionCfg(command=COMMAND, pool=OPPONENT_POOL, pfsp_floor=PFSP_FLOOR,
++                                                 perturb_prob=OPPONENT_PERTURB_PROB,
++                                                 perturb_from=OPPONENT_PERTURB_FROM)
+ 
+     # === REWARDS ===
+     # Pose reward configuration
+@@ -610,9 +792,11 @@ def make_env_cfg(
+         params={"sensor_name": self_collision_cfg.name},
+     )
+ 
+-    # air_time window [0.125, 0.300] s, a fixed 1.0 (no knob): it keeps the duck
+-    # stepping backwards. The tug's command is never zero, so every env steps.
+-    cfg.rewards["air_time"].weight = 1.0
++    # air_time window [0.125, 0.300] s, no knob: it keeps the duck stepping
++    # backwards. The tug's command is never zero, so every env steps. 0.2 (was
++    # 1.0): strategy A, a duck that may plant its feet and hold when the string
++    # is level, and step only when the opponent gives way.
++    cfg.rewards["air_time"].weight = 0.2
+     cfg.rewards["air_time"].params["command_threshold"] = 0.01
+     cfg.rewards["air_time"].params["threshold_min"] = 0.125
+     cfg.rewards["air_time"].params["threshold_max"] = 0.300
+@@ -626,6 +810,10 @@ def make_env_cfg(
+     # walking back at -0.30 m/s earns, not e^-0.9 = 0.41.
+     cfg.rewards["track_linear_velocity"].weight = knobs["back_reward"]
+     cfg.rewards["track_linear_velocity"].params["std"] = math.sqrt(0.05)
++    # J: its brake off (track_backwards_at_least): walking back faster than -0.30 m/s
++    # keeps the full reward. Two-sided, the leaders' 0.7 m/s yank kept 0.04 of it.
++    cfg.rewards["track_linear_velocity"].func = track_backwards_at_least
++    cfg.rewards["track_linear_velocity"].params.pop("asset_cfg", None)
+     cfg.rewards["track_angular_velocity"].weight = 2.0
+     cfg.rewards["track_angular_velocity"].params["std"] = math.sqrt(0.5)
+ 
+@@ -650,8 +838,10 @@ def make_env_cfg(
+     # opponent moves the marker at 0.15 m/s, tanh(3).
+     cfg.rewards["marker_ground"] = RewardTermCfg(
+         func=MarkerGround,
+-        weight=knobs["pull_reward"],
+-        params={"scale": 0.05},
++        weight=knobs["pull_reward"] if MARKER_WEIGHT is None else MARKER_WEIGHT,
++        # H: 0.3 (was 0.05). At 0.05 m/s the term saturated: a marker won at 5 cm/s paid as much
++        # a step as one yanked at the leaders' ~70 cm/s, so nothing paid for speed but won_fast.
++        params={"scale": MARKER_SCALE, "max_tilt_deg": MARKER_MAX_TILT_DEG},
+     )
+     # The ground kept between the string end and the pit's west edge; the scale
+     # is the margin the duck starts with (0.35 m), so giving ground costs from
+@@ -669,6 +859,23 @@ def make_env_cfg(
+     if stay_upright:
+         cfg.rewards["down"] = RewardTermCfg(func=ended_by, weight=-50.0 * stay_upright, params={"terms": ("down",)})
+     cfg.rewards["win"] = RewardTermCfg(func=ended_by, weight=50.0, params={"terms": ("opponent_in_pit",)})
++    # League: a pit pays more the sooner it comes (won_fast), up to +300 at once,
++    # +215 at 1 s, +110 at 3 s: the yank the board's leaders win with.
++    cfg.rewards["win_fast"] = RewardTermCfg(func=won_fast, weight=300.0, params={"tau_s": 3.0})
++    # P: the time limit's verdict, a pit's worth either way (marker_verdict). The bout ends there on the
++    # Arena, so the episode does too: no bootstrapping past it (time_out off), the critic reading the time left.
++    cfg.rewards["marker_verdict"] = RewardTermCfg(func=marker_verdict, weight=50.0)
++    # P7, for juicenv (P6-1700 6-94): after 2 s both ducks freeze, the slack string sags into the pit and the marker
++    # creeps to the duck whose end is farther back and higher; and P6's back lean flips over in 37 % of those bouts.
++    # marker_hold prices the marker's side every step (tanh(-x/5 cm), worth pit_margin_reward's scale), the pit
++    # margin 1 -> 3 pays the end kept back, over_lean costs the lean past ~96 deg before the flip at ~110.
++    # P7 lost the lying-back family for it (cup sim 45 % -> 10-25 %: GinDuck 4-26, azukiq 6-23) while juicenv went
++    # only 1-29 -> 11-19; off unless TUG_P7_REWARDS=1 (P8 on, P6's rewards).
++    if __import__("os").environ.get("TUG_P7_REWARDS", "0") == "1":
++        cfg.rewards["marker_hold"] = RewardTermCfg(func=marker_hold, weight=1.0, params={"scale": 0.05})
++        cfg.rewards["pit_margin_reward"].weight = 3.0
++        cfg.rewards["over_lean"] = RewardTermCfg(func=over_lean, weight=-5.0, params={"gravity_z": 0.1})
++    cfg.terminations["time_out"].time_out = False
+ 
+     # Action smoothness: stage-0 value; the action_rate_weight curriculum below
+     # ramps it -0.1 → -1.0 by iter 1500.
+@@ -702,6 +909,13 @@ def make_env_cfg(
+         time_out=False,
+         params={"asset_cfg": SceneEntityCfg("opponent")},
+     )
++    # A world blowing up (2026-11-17): on this machine 2-14 worlds of 4096 a step diverge over 10-20 steps, joint
++    # speeds 100 -> 10^4 rad/s, before any NaN. nan_state never fired, body_ang_vel paid down to -1e7 a step, and P4's
++    # critic (value loss 1e12) and then its policy collapsed by iteration 200. Healthy worlds stay under 16 rad/s at
++    # the 99th percentile: past 100 rad/s (joints or trunk) or 20 m/s, either duck, the episode ends paying nothing.
++    for _name, _asset in (("blown_up", "robot"), ("opponent_blown_up", "opponent")):
++        cfg.terminations[_name] = TerminationTermCfg(
++            func=blown_up, time_out=False, params={"asset_cfg": SceneEntityCfg(_asset)})
+     cfg.terminations["in_pit"] = TerminationTermCfg(
+         func=mdp.root_height_below_minimum,
+         params={"minimum_height": -PIT_DROP_M},
+@@ -732,8 +946,8 @@ def make_env_cfg(
+         )
+     else:
+         cfg.terminations["fell"] = TerminationTermCfg(
+-            func=ArenaFall,
+-            params={"fall_gravity_z": FALL_GRAVITY_Z, "hold_steps": hold_steps},
++            func=ForwardFall,
++            params={"fall_gravity_z": FALL_GRAVITY_Z, "hold_steps": hold_steps, "flip_gravity_z": FLIP_GRAVITY_Z},
+         )
+ 
+     # Events
+@@ -923,7 +1137,8 @@ def make_env_cfg(
+         params={"offset": STRING_OFFSET, "pit_edge_x": -PIT_M / 2},
+     )
+     cfg.observations["critic"].terms["opponent"] = ObservationTermCfg(func=opponent_state)
+-    for name, func in (("string_length", string_length), ("marker_x", marker_x)):
++    for name, func in (("string_length", string_length), ("marker_x", marker_x), ("opponent_id", opponent_id),
++                       ("time_left", time_left)):
+         cfg.observations["critic"].terms[name] = ObservationTermCfg(func=func)
+ 
+     # Projected gravity, the slot the Arena feeds the policy.
+@@ -1174,7 +1389,7 @@ RL_CFG = RslRlOnPolicyRunnerCfg(
+     # The learner starts as the reference duck (D19): ReferenceActor loads its layers and normalizer
+     # and starts its action noise at WARM_START_STD; init_std is MLPModel's, a start from scratch.
+     actor=RslRlModelCfg(
+-        class_name="microduck_challenges.tug_of_war.opponent:ReferenceActor",
++        class_name="microduck_challenges.tug_of_war.opponent:WarmStartActor",
+         hidden_dims=(512, 256, 128),
+         activation="elu",
+         obs_normalization=True,
+diff --git a/src/microduck_challenges/tug_of_war/opponent.py b/src/microduck_challenges/tug_of_war/opponent.py
+index c6fbd5e..7761ab8 100644
+--- a/src/microduck_challenges/tug_of_war/opponent.py
++++ b/src/microduck_challenges/tug_of_war/opponent.py
+@@ -11,6 +11,7 @@ its own BAM servos.
+ The HF job installs no Arena: nothing here imports it; tests/test_tug_of_war.py pins each copy.
+ """
+ 
++import copy
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -21,8 +22,15 @@ from mjlab.envs.mdp.actions import JointPositionAction, JointPositionActionCfg
+ from onnx import helper, numpy_helper
+ from rsl_rl.models import MLPModel
+ 
++from .rewards import marker_x
++
+ REFERENCE = Path(__file__).with_name("reference.onnx")  # the Arena's reference duck, t20-500, walking upright (Plan I)
++# League training: the learner's warm start (our own stratA-100, exported) and the sparring
++# partners beside the reference, in the git-ignored logs/ (not ours to redistribute).
++LOGS = Path(__file__).parents[3] / "logs"
++WARM_START = LOGS / "eval" / "leagueN3_400" / "policy.onnx"  # P: N3-400 (147.5 cm, cup-1 quarter-final); N3: N2-200 (154.4 cm); N K4-800 (147.3 cm); K4 K3-400 (153.8 cm); L3 K3-700; L, L2 K3-100; A-K3 stratA_100
+ REFERENCE_SEEN = 1003 * 24 * 4096  # t20-500's normalizer count: rollouts (its walker start's 502, its own 501) × steps × envs
++PFSP_DECAY = 0.998  # a reset (about a control step): the record's memory, ~500 steps, ~20 PPO iterations
+ WARM_START_STD = 0.5  # the warm-started learner's action noise: t20-500's own at 500, 0.36 to 0.70, mean 0.50, it walked upright under
+ 
+ # The actor rsl_rl exports (Decision 4), node by node: its op and attributes, ONNX's defaults in.
+@@ -72,6 +80,90 @@ def load_actor(path: Path) -> torch.nn.Sequential:
+     return torch.nn.Sequential(*modules)
+ 
+ 
++def load_any_actor(path: Path) -> torch.nn.Sequential:
++    """load_actor for any depth (P8's pool of every leaderboard entry): Sub(mean) → Div(std), then Gemm
++    (transB=1) and Elu by turns, ending on a Gemm. A ValueError names the first node outside it."""
++    graph = onnx.load(path).graph
++    nodes = list(graph.node)
++    if len(nodes) < 3 or len(nodes) % 2 == 0:
++        raise ValueError(f"{path}: {len(nodes)} nodes")
++    for k, node in enumerate(nodes):
++        op, attributes = _ACTOR[k] if k < 2 else (_GEMM if k % 2 == 0 else _ELU)
++        given = {a.name: helper.get_attribute_value(a) for a in node.attribute}
++        if node.op_type != op or {**_ONNX_DEFAULTS.get(op, {}), **given} != attributes:
++            raise ValueError(f"{path}: node {node.name!r} is {node.op_type} {given}, the actor's is {op} {attributes}")
++    weights = {w.name: torch.tensor(numpy_helper.to_array(w)) for w in graph.initializer}
++    sub, div, *layers = nodes
++    modules = [Normalize(weights[sub.input[1]], weights[div.input[1]])]
++    for node in layers:
++        if node.op_type == "Elu":
++            modules.append(torch.nn.ELU())
++            continue
++        weight, bias = weights[node.input[1]], weights[node.input[2]]
++        linear = torch.nn.Linear(weight.shape[1], weight.shape[0])
++        linear.load_state_dict({"weight": weight, "bias": bias})
++        modules.append(linear)
++    return torch.nn.Sequential(*modules)
++
++
++def mix_actors(a: torch.nn.Sequential, b: torch.nn.Sequential, alpha: float) -> torch.nn.Sequential:
++    """P8's novel opponents: the weight-space blend alpha·a + (1-alpha)·b of two actors of one shape, normalizers
++    included: a style between two existing ones that no player entered."""
++    sa, sb = a.state_dict(), b.state_dict()
++    if sa.keys() != sb.keys() or any(sa[k].shape != sb[k].shape for k in sa):
++        raise ValueError("mix_actors: the two actors differ in shape")
++    mixed = copy.deepcopy(a)
++    mixed.load_state_dict({k: alpha * sa[k] + (1 - alpha) * sb[k] for k in sa})
++    return mixed
++
++
++def random_actor(seed: int) -> torch.nn.Sequential:
++    """P8's random opponents: a posture of its own (each joint's target offset ~ N(0, 0.4 rad)) held with a small
++    random linear reflex on the 61 observations: a duck no one trained, anchoring or flailing its own way."""
++    g = torch.Generator().manual_seed(seed)
++    linear = torch.nn.Linear(61, 14)
++    with torch.no_grad():
++        linear.weight.copy_(torch.randn(14, 61, generator=g) * 0.05)
++        linear.bias.copy_(torch.randn(14, generator=g) * 0.4)
++    return torch.nn.Sequential(Normalize(torch.zeros(61), torch.ones(61)), linear)
++
++
++def make_opponent(spec) -> tuple[str, torch.nn.Sequential]:
++    """A pool entry's name and actor: a Path (exactly the actor, or any depth), ("mix", a, b, alpha) or
++    ("random", seed)."""
++    if isinstance(spec, Path):
++        name = spec.parent.name if spec.stem == "policy" else spec.stem
++        try:
++            return name, load_actor(spec)
++        except ValueError:
++            return name, load_any_actor(spec)
++    kind, *args = spec
++    if kind == "mix":
++        a, b, alpha = args
++        return f"mix_{make_opponent(a)[0]}_{make_opponent(b)[0]}_{alpha:.2f}", mix_actors(
++            make_opponent(a)[1], make_opponent(b)[1], alpha)
++    if kind == "random":
++        return f"random_{args[0]}", random_actor(args[0])
++    if kind == "graph":
++        from .onnx_graph import GraphActor
++        return f"graph_{Path(args[0]).stem}", GraphActor(Path(args[0]))
++    raise ValueError(f"pool entry {spec!r}")
++
++
++class WarmStartActor(MLPModel):
++    """The learner's actor starting as the policy at `WARM_START` (an exported ONNX, its normalizer
++    baked in), as ReferenceActor starts it as the reference duck."""
++
++    def __init__(self, *args, distribution_cfg: dict, **kwargs):
++        super().__init__(*args, distribution_cfg={**distribution_cfg, "init_std": WARM_START_STD}, **kwargs)
++        normalize, *layers = load_actor(WARM_START)
++        self.mlp.load_state_dict(torch.nn.Sequential(*layers).state_dict())
++        std = normalize.std - self.obs_normalizer.eps
++        self.obs_normalizer.load_state_dict(
++            {"_mean": normalize.mean, "_var": std**2, "_std": std, "count": torch.tensor(REFERENCE_SEEN)}
++        )
++
++
+ class ReferenceActor(MLPModel):
+     """The learner's actor (RL_CFG's), starting as the reference duck (`--agent.actor.class-name
+     MLPModel` starts from scratch instead).
+@@ -94,11 +186,27 @@ class ReferenceActor(MLPModel):
+ 
+ @dataclass(kw_only=True)
+ class OpponentActionCfg(JointPositionActionCfg):
+-    """The opponent's servos, driven by `reference.onnx` on the event's `command` (env.COMMAND)."""
++    """The opponent's servos, driven by `reference.onnx` on the event's `command` (env.COMMAND), or,
++    with `pool`, by one of several frozen policies (path, weight), drawn per env at each reset."""
+ 
+     entity_name: str = "opponent"
+     actuator_names: tuple[str, ...] = (".*",)
+     command: tuple[float, ...]
++    pool: tuple[tuple[Path, float], ...] = ((REFERENCE, 1.0),)
++    # PFSP (league P): None draws by the pool's weights alone; a number draws each by its weight times
++    # (pfsp_floor + its loss rate²), the learner's record against it decayed by PFSP_DECAY a reset.
++    pfsp_floor: float | None = None
++    # P8: each bout, with this probability, the drawn opponent is varied so its style is not the one it entered: its
++    # observations scaled per number (= its first layer's columns), its action gained, offset per joint and
++    # noised, and executed 0..max steps late. 0 keeps every opponent exactly as entered (P7 and before).
++    perturb_prob: float = 0.0
++    perturb_obs_scale: float = 0.1     # each of the 61 numbers × U(1 - s, 1 + s)
++    perturb_gain: float = 0.2          # the action × U(1 - g, 1 + g)
++    perturb_bias_rad: float = 0.05     # + N(0, b) per joint, the bout long
++    perturb_noise_rad: float = 0.03    # + N(0, U(0, n)) each step
++    perturb_max_delay: int = 2         # executed 0..d control steps late
++    # P9: only the pool's entries from this index on are ever varied (the real field before it plays as entered).
++    perturb_from: int = 0
+ 
+     def build(self, env) -> "OpponentAction":
+         return OpponentAction(self, env)
+@@ -111,15 +219,33 @@ class OpponentAction(JointPositionAction):
+     Nothing randomises it (Decision 7), as on the Arena: no observation noise, delay or encoder
+     bias, and its servos run on the Arena's nominal battery (env.OPPONENT_CFG)."""
+ 
+-    policy: Callable[[torch.Tensor], torch.Tensor]
++    policies: list[Callable[[torch.Tensor], torch.Tensor]]
++    which: torch.Tensor  # (n,): each env's index into `policies`, drawn at reset
+ 
+     def __init__(self, cfg: OpponentActionCfg, env):
+         super().__init__(cfg=cfg, env=env)
+-        self.policy = load_actor(REFERENCE).to(self.device).eval()
++        loaded = [make_opponent(spec) for spec, _ in cfg.pool]
++        self.policies = [actor.to(self.device).eval() for _, actor in loaded]
++        self.names = [name for name, _ in loaded]
++        self._base = torch.tensor([w for _, w in cfg.pool], device=self.device)
++        self._weights = self._base.clone()
++        # PFSP's record, the learner's decided episodes against each, and the marker each env ended on.
++        self._won = torch.zeros(len(cfg.pool), device=self.device)
++        self._played = torch.zeros(len(cfg.pool), device=self.device)
++        self._marker = torch.zeros(self.num_envs, device=self.device)
++        self.which = torch.multinomial(self._weights, self.num_envs, replacement=True)
+         self._command = torch.tensor(cfg.command, device=self.device).expand(self.num_envs, -1)
+         # The parent sized its raw action by action_dim, 0: the opponent's is its policy's, (n, 14).
+         self._raw_actions = torch.zeros(self.num_envs, self._num_targets, device=self.device)
+         self.prev_joint_vel = torch.zeros_like(self._raw_actions)
++        n, j = self.num_envs, self._num_targets
++        self._on = torch.zeros(n, 1, device=self.device)  # P8's variation, drawn per bout (all off at 0)
++        self._obs_scale = torch.ones(n, 61, device=self.device)
++        self._gain = torch.ones(n, 1, device=self.device)
++        self._bias = torch.zeros(n, j, device=self.device)
++        self._noise = torch.zeros(n, 1, device=self.device)
++        self._delay = torch.zeros(n, dtype=torch.long, device=self.device)
++        self._history = torch.zeros(cfg.perturb_max_delay + 1, n, j, device=self.device)
+ 
+     @property
+     def action_dim(self) -> int:
+@@ -152,12 +278,71 @@ class OpponentAction(JointPositionAction):
+         """`actions` is the agent's empty slice. The duck observes, acts, and keeps this step's joint
+         velocity for its next observation, as `_Duck.act` does; the parent sets its targets."""
+         obs = self.observe()
++        action = torch.empty(obs.shape[0], self._num_targets, device=self.device)
++        if self.cfg.perturb_prob > 0:  # P8 scaled every bout's here, varied or not: fixed for P9
++            obs = obs * torch.where(self._on > 0, self._obs_scale, torch.ones_like(self._obs_scale))
+         with torch.no_grad():
+-            action = self.policy(obs)
++            for k, policy in enumerate(self.policies):
++                mask = self.which == k
++                if mask.any():
++                    action[mask] = policy(obs[mask])
++        if self.cfg.perturb_prob > 0:
++            varied = action * self._gain + self._bias + self._noise * torch.randn_like(action)
++            self._history = torch.roll(self._history, 1, dims=0)
++            self._history[0] = varied
++            delayed = self._history[self._delay, torch.arange(self.num_envs, device=self.device)]
++            action = torch.where(self._on > 0, delayed, action)
+         self.prev_joint_vel[:] = self._entity.data.joint_vel[:, self.target_ids]
++        if self.cfg.pfsp_floor is not None:
++            self._marker[:] = marker_x(self._env).squeeze(-1)  # a step stale at the reset: enough for its side
+         super().process_actions(action)
+ 
++    def _record(self, env_ids: torch.Tensor) -> None:
++        """PFSP: score the episodes `env_ids` ended, the learner's win (opponent in the pit, or the marker on
++        its side at the time limit) or loss (in the pit, down, or the marker on the far side), and redraw
++        the weights. Both pits on one step, a NaN or a dead-centre marker decide nothing."""
++        tm = self._env.termination_manager
++        names = tm.active_terms
++        timed = tm.get_term("time_out")[env_ids]
++        marker = self._marker[env_ids]
++        won = tm.get_term("opponent_in_pit")[env_ids] | (timed & (marker < 0))
++        lost = timed & (marker > 0)
++        for name in ("in_pit", "fell", "down"):
++            if name in names:
++                lost = lost | tm.get_term(name)[env_ids]
++        decided = won ^ lost
++        which = self.which[env_ids][decided]
++        self._won.mul_(PFSP_DECAY).index_add_(0, which, won[decided].float())
++        self._played.mul_(PFSP_DECAY).index_add_(0, which, torch.ones_like(which, dtype=torch.float))
++        rate = (self._won + 1) / (self._played + 2)  # Laplace: 0.5 before any episode
++        self._weights = self._base * (self.cfg.pfsp_floor + (1 - rate) ** 2)
++        self._env.extras.setdefault("log", {}).update(
++            {f"Opponent/{name}_won": rate[k] for k, name in enumerate(self.names)})
++
+     def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+         """A new bout: no joint velocity kept (a reset's are zeros), and the parent zeroes the last action."""
+         self.prev_joint_vel[env_ids] = 0.0
++        if self.cfg.pfsp_floor is not None and isinstance(env_ids, torch.Tensor) and hasattr(self._env, "termination_manager"):
++            self._record(env_ids)
++        if len(self.policies) > 1:
++            n = self.num_envs if env_ids is None or isinstance(env_ids, slice) else len(env_ids)
++            self.which[env_ids] = torch.multinomial(self._weights, n, replacement=True)
++        if self.cfg.perturb_prob > 0:
++            self._vary(env_ids)
+         super().reset(env_ids)
++
++    def _vary(self, env_ids) -> None:
++        """P8: draw each reset bout's variation (see OpponentActionCfg.perturb_*)."""
++        c = self.cfg
++        ids = torch.arange(self.num_envs, device=self.device) if env_ids is None or isinstance(env_ids, slice) else env_ids
++        m = len(ids)
++        u = lambda *shape: torch.rand(*shape, device=self.device)
++        self._on[ids] = ((u(m, 1) < c.perturb_prob) & (self.which[ids, None] >= c.perturb_from)).float()
++        self._obs_scale[ids] = 1 + c.perturb_obs_scale * (2 * u(m, 61) - 1)
++        self._gain[ids] = 1 + c.perturb_gain * (2 * u(m, 1) - 1)
++        self._bias[ids] = c.perturb_bias_rad * torch.randn(m, self._num_targets, device=self.device)
++        self._noise[ids] = c.perturb_noise_rad * u(m, 1)
++        self._delay[ids] = torch.randint(0, c.perturb_max_delay + 1, (m,), device=self.device)
++        off = self._on[ids] == 0  # an unvaried bout sees the opponent's observations as entered
++        self._obs_scale[ids] = torch.where(off, torch.ones_like(self._obs_scale[ids]), self._obs_scale[ids])
++        self._history[:, ids] = 0.0
+diff --git a/src/microduck_challenges/tug_of_war/rewards.py b/src/microduck_challenges/tug_of_war/rewards.py
+index 38efdb4..710c8fc 100644
+--- a/src/microduck_challenges/tug_of_war/rewards.py
++++ b/src/microduck_challenges/tug_of_war/rewards.py
+@@ -84,16 +84,75 @@ class MarkerGround(ManagerTermBase):
+         super().__init__(env)
+         self._best = torch.full((env.num_envs,), float("nan"), device=env.device)
+ 
+-    def __call__(self, env, scale: float) -> torch.Tensor:
++    def __call__(self, env, scale: float, max_tilt_deg: float | None = None) -> torch.Tensor:
+         x = marker_x(env).squeeze(-1)
+         best = torch.where(self._best.isnan(), x, self._best)
+         self._best = torch.minimum(best, x)
+-        return torch.tanh((best - x).clamp(min=0.0) / (scale * env.step_dt))
++        paid = torch.tanh((best - x).clamp(min=0.0) / (scale * env.step_dt))
++        if max_tilt_deg is None:
++            return paid
++        # K4: ground won while the trunk is tilted past max_tilt_deg pays nothing (and stays won):
++        # K3 and L2 learned to throw themselves back, a burst of marker speed worth far more than the fall.
++        upright = env.scene["robot"].data.projected_gravity_b[:, 2] <= -math.cos(math.radians(max_tilt_deg))
++        return paid * upright
+ 
+     def reset(self, env_ids) -> None:
+         self._best[env_ids] = float("nan")
+ 
+ 
++def track_backwards_at_least(env, std: float, command_name: str) -> torch.Tensor:
++    """(n,): track_linear_velocity with its brake off: walking back FASTER than the commanded vx (< 0)
++    costs nothing, only slower, sideways or vertical speed does. The two-sided term paid 0.04 of its
++    best at the leaders' ~0.7 m/s yank; the Arena judges only the pit, never the command."""
++    command = env.command_manager.get_command(command_name)
++    actual = env.scene["robot"].data.root_link_lin_vel_b
++    slow = (actual[:, 0] - command[:, 0]).clamp(min=0.0)
++    error = slow**2 + (command[:, 1] - actual[:, 1]) ** 2 + actual[:, 2] ** 2
++    return torch.exp(-error / std**2)
++
++
++def won_fast(env, tau_s: float) -> torch.Tensor:
++    """(n,): exp(-t / tau_s) on the step the opponent drops into the pit, t the episode's time: a pit at
++    0.7 s pays 0.50 at tau 1.0 s, one at 3 s 0.05. The Arena rates the marker at the pit, nearest the
++    learner when the opponent is yanked in before it can resist."""
++    t = env.episode_length_buf.float() * env.step_dt
++    return ended_by(env, ("opponent_in_pit",)) * torch.exp(-t / tau_s)
++
++
++def marker_verdict(env) -> torch.Tensor:
++    """(n,): the Arena's verdict at the time limit, +1 with the marker on the learner's side (x < 0), -1 on the
++    opponent's, 0 dead centre; nothing on any other step. P: cup 1's anchors (witcheer 5-22, Unique007 12-15
++    against N3-400) win 45 s bouts by a few cm of marker, and marker_ground pays only new ground, never ground
++    won back, so nothing priced the end of a long bout."""
++    return ended_by(env, ("time_out",)) * -torch.sign(marker_x(env).squeeze(-1))
++
++
++def marker_hold(env, scale: float) -> torch.Tensor:
++    """(n,): every step, tanh(-x / scale) of the marker: + on the learner's side, - on the opponent's. P7: against
++    juicenv both ducks freeze within 2 s, the string goes slack and sags into the pit, and its middle creeps 3-8 cm
++    to the duck whose end is farther back and higher over 40 s (training and Arena alike). marker_ground pays only
++    new ground and marker_verdict only the last step, so nothing priced that creep step by step."""
++    return torch.tanh(-marker_x(env).squeeze(-1) / scale)
++
++
++def over_lean(env, gravity_z: float) -> torch.Tensor:
++    """(n,): how far the trunk is tipped past `gravity_z` of projected gravity z, 0 below it. P7: P6's back lean
++    over-rotates into a backflip (`fell` past FLIP_GRAVITY_Z) in 37 % of training bouts against juicenv, at
++    0.6 s; a graded cost before the cliff, so the lean is checked rather than ended."""
++    return (env.scene["robot"].data.projected_gravity_b[:, 2] - gravity_z).clamp(min=0.0)
++
++
++def time_left(env) -> torch.Tensor:
++    """(n, 1): the share of the episode left, for the critic, which values marker_verdict at the time limit."""
++    return 1.0 - env.episode_length_buf.unsqueeze(-1).float() / env.max_episode_length
++
++
++def opponent_id(env) -> torch.Tensor:
++    """(n, k): one-hot, which pool policy drives the opponent this episode, for the critic."""
++    term = env.action_manager.get_term("opponent")
++    return torch.nn.functional.one_hot(term.which, len(term.policies)).float()
++
++
+ def ended_by(env, terms: tuple[str, ...]) -> torch.Tensor:
+     """(n,): 1.0 where one of the named terminations fired this step, else 0.0."""
+     fired = torch.stack([env.termination_manager.get_term(name) for name in terms]).any(dim=0)
+@@ -122,6 +181,18 @@ class ArenaFall(ManagerTermBase):
+         self._tipped_for[env_ids] = 0
+ 
+ 
++class ForwardFall(ArenaFall):
++    """ArenaFall with lying back allowed (league P): past `fall_gravity_z` the trunk counts as down only
++    tipped towards the opponent or sideways; leaning away from it (the pitch outweighing the roll), only
++    past `flip_gravity_z`. Cup 1's winner azukiq and its five near copies lie back ~70 deg within 0.3 s and
++    drag the string (N3-400 0-29); the Arena's fall rule ended every such episode, so no learner found it."""
++
++    def __call__(self, env, fall_gravity_z: float, hold_steps: int, flip_gravity_z: float) -> torch.Tensor:
++        g = env.scene["robot"].data.projected_gravity_b
++        back = -g[:, 0] > g[:, 1].abs()  # the pitch, + leaning away from the opponent (is_upright)
++        return self._held(((g[:, 2] > fall_gravity_z) & ~back) | (g[:, 2] > flip_gravity_z), hold_steps)
++
++
+ def is_upright(z, gravity_b, head_z, neck_dev):
+     """Walking upright's bands (env D22), a mask over the leading dims of numpy arrays or torch tensors
+     alike: the trunk `z` m high, its projected gravity `gravity_b` (..., 3), the head's centre of mass
+diff --git a/tests/test_tug_of_war.py b/tests/test_tug_of_war.py
+index d234b12..13e2a37 100644
+--- a/tests/test_tug_of_war.py
++++ b/tests/test_tug_of_war.py
+@@ -202,15 +202,20 @@ def test_either_pit_ends_the_episode_and_pays_its_side(cfg):
+     """Either pit, as on the Arena; and the learner's fall, training only (the Arena judges only the pit),
+     so the duck keeps learning to stand and pull instead of lying on its side for the rest of the episode."""
+     t, r = cfg.terminations, cfg.rewards
+-    assert set(t) == {"time_out", "nan_state", "opponent_nan_state", "in_pit", "opponent_in_pit", "fell"}
++    assert set(t) == {"time_out", "nan_state", "opponent_nan_state", "in_pit", "opponent_in_pit", "fell",
++                      "blown_up", "opponent_blown_up"}
++    # a world blowing up ends, paying nothing, for either duck
++    for name, asset in (("blown_up", "robot"), ("opponent_blown_up", "opponent")):
++        assert (t[name].time_out, t[name].params["asset_cfg"].name) == (False, asset)
+     # The critic reads the opponent's state: a NaN there ends the episode too, paying nothing (not `out` or `win`).
+     assert (t["opponent_nan_state"].func, t["opponent_nan_state"].time_out) == (t["nan_state"].func, False)
+     assert t["opponent_nan_state"].params == {"asset_cfg": SceneEntityCfg("opponent")}
+     assert t["in_pit"].params["minimum_height"] == t["opponent_in_pit"].params["minimum_height"] == -arena_tug.PIT_DROP_M
+     assert t["opponent_in_pit"].params["asset_cfg"].name == "opponent"
+-    assert t["fell"].func is rewards.ArenaFall
++    assert t["fell"].func is rewards.ForwardFall   # league P: the Arena's rule, lying back allowed
+     assert t["fell"].params == {"fall_gravity_z": EVENT.termination.fall_gravity_z,
+-                                "hold_steps": round(EVENT.termination.fall_hold_s / 0.02)}
++                                "hold_steps": round(EVENT.termination.fall_hold_s / 0.02),
++                                "flip_gravity_z": tug.FLIP_GRAVITY_Z}
+     assert (r["out"].func, r["out"].weight, r["out"].params) == (rewards.ended_by, -50.0, {"terms": ("in_pit", "fell")})
+     assert (r["win"].func, r["win"].weight, r["win"].params) == (rewards.ended_by, 50.0, {"terms": ("opponent_in_pit",)})
+     fired = {"in_pit": torch.tensor([True, False, False, True]), "fell": torch.tensor([False, True, False, False]),
+@@ -235,13 +240,36 @@ def test_a_fall_is_the_arenas_rule(cfg):
+     gravity = torch.tensor([[0.0, 0.0, -1.0], [0.0, -1.0, 0.0]])   # env 0 upright, env 1 on its side
+     env = SimpleNamespace(num_envs=2, device="cpu",
+                           scene={"robot": SimpleNamespace(data=SimpleNamespace(projected_gravity_b=gravity))})
+-    term = rewards.ArenaFall(cfg.terminations["fell"], env)
++    term = rewards.ForwardFall(cfg.terminations["fell"], env)
+     seen = [term(env, **params).tolist() for _ in range(params["hold_steps"])]
+     assert seen[-2:] == [[False, False], [False, True]]   # out on the step that completes the hold
+     term.reset(torch.tensor([1]))
+     assert term(env, **params).tolist() == [False, False]
+ 
+ 
++def test_lying_back_is_not_a_fall_but_bowing_over_is(cfg):
++    """League P: past the Arena's tilt, a trunk leaning away from the opponent (projected gravity -x in its
++    frame, the pitch +) stays in until it flips past ~110 deg; one bowed towards it is down."""
++    params = cfg.terminations["fell"].params
++    tilt = lambda deg, gx: [gx * math.sin(math.radians(deg)), 0.0, -math.cos(math.radians(deg))]
++    gravity = torch.tensor([tilt(80, -1), tilt(80, 1), tilt(120, -1), tilt(40, 1)])   # back, forward, flipped, upright
++    env = SimpleNamespace(num_envs=4, device="cpu",
++                          scene={"robot": SimpleNamespace(data=SimpleNamespace(projected_gravity_b=gravity))})
++    term = rewards.ForwardFall(cfg.terminations["fell"], env)
++    seen = [term(env, **params).tolist() for _ in range(params["hold_steps"])]
++    assert seen[-1] == [False, True, True, False]
++
++
++def test_the_time_limit_pays_the_marker_side():
++    """League P: at the time limit the marker's side pays +1 (west, the learner's) or -1, nothing before."""
++    x = torch.tensor([-0.1, 0.1, -0.1])
++    env = SimpleNamespace(termination_manager=SimpleNamespace(get_term={"time_out": torch.tensor([True, True, False])}.get),
++                          sim=SimpleNamespace(data=None))
++    with pytest.MonkeyPatch.context() as mp:
++        mp.setattr(rewards, "marker_x", lambda env: x.unsqueeze(-1))
++        assert rewards.marker_verdict(env).tolist() == [1.0, -1.0, 0.0]
++
++
+ # Postures the posture probe measured (2026-10-22, pull-phase medians): trunk z m, pitch ° (+ the trunk's top leaning away
+ # from the opponent), roll °, head COM z m, neck_pitch and head_pitch off STAND °.
+ WALKER_BACK = (0.120, -1.0, 2.0, 0.236, 8.0, -1.0)     # BEST_alpha_walking backwards at -0.40
+@@ -717,12 +745,12 @@ def test_the_opponent_acts_on_the_arenas_joints(live):
+     # mjlab_microduck's HOME_FRAME is rounded to 4 decimals: the learner carries the same gap.
+     assert home[0].tolist() == pytest.approx(list(DEFAULT_POSE), abs=5e-5)
+     act = torch.linspace(-0.2, 0.2, 14).expand(2, 14)
+-    policy, term.policy = term.policy, lambda obs: act
++    policies, term.policies = term.policies, [lambda obs: act[: len(obs)]] * len(term.policies)
+     try:
+         term.process_actions(torch.zeros(2, 0))
+         term.apply_actions()
+     finally:
+-        term.policy = policy
++        term.policies = policies
+     expected = home + act * ACTION_SCALE   # runner._Duck.act, on the robot's own default
+     assert torch.allclose(duck.data.joint_pos_target[:, term.target_ids], expected, atol=1e-6)
+     assert torch.equal(term.last_action, act)   # the policy's raw output, as runner._Duck keeps it
