@@ -148,9 +148,3 @@ uv run --group workshop arena score policy.onnx --event tug-of-war    # 기준 �
 | `uv run train`(rsl_rl PPO) | 학습 단계별 설정 (`scripts/`) |
 
 patch의 기준 커밋은 `5cee942`이고, 수정분은 컵 3 제출 시점의 커밋 `e5610f7`(2026-11-18)까지입니다. P10은 이 코드에서 lr과 목표 KL만 명령줄로 바꿔 학습했습니다.
-
-## 팀원 및 기여
-
-| 이름 | 기여 |
-|---|---|
-| (작성) | (작성) |
