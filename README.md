@@ -40,17 +40,25 @@ uv run --group workshop arena score p10.onnx --event tug-of-war
 
 ## 구성
 
-이 저장소에는 **우리가 직접 작성한 강화학습 코드만** 들어 있습니다.
+이 저장소에는 **우리가 직접 작성한 학습·평가 코드만** 들어 있습니다.
 로봇 모델, 시뮬레이터, 대회 엔진(Arena), 학습 템플릿은 주최측 저장소 것을 사용합니다. 그 코드는 재배포하지 않고 `setup.sh`가 내려받습니다.
 
 ```
-patches/tug_of_war.patch   주최측 파일에 대한 우리 수정분 (5개 파일, +526/-27, 아래 표)
+patches/tug_of_war.patch   주최측 파일에 대한 우리 수정분, 컵 3 제출 시점 e5610f7 (5개 파일, +526/-27, 아래 표)
+patches/experiments_7aab0ad.patch   실험 E1~E4를 돌린 시점(7aab0ad, 2026-11-17)의 수정분 (./setup.sh --experiments)
 src/microduck_challenges/tug_of_war/onnx_graph.py   새로 작성한 파일 (106줄, 전부 우리 코드)
 rl/myppo.py                직접 구현한 PPO / A2C
 scripts/train_p6.sh        P6 학습 명령 (P5-1400 → P6)
 scripts/train_p10.sh       P10 학습 명령 (P6-1700 → P10, 컵 3 우승 정책)
 scripts/grow_critic.py     상대 풀이 늘었을 때 체크포인트의 critic 입력(상대 one-hot)을 넓힘
 logs/eval/leagueN3_400/policy.onnx   warm start 시작점 N3-400 (opponent.py의 WARM_START)
+logs/tools/run_experiments.sh   실험 E1~E4 전체 실행 (21회 학습 + 체크포인트별 평가)
+logs/tools/watch_eval.sh   체크포인트가 저장될 때마다 ONNX export → rating → 필드 평가 → summary 한 줄
+logs/tools/eval_field3.sh  한 정책을 컵 3 참가자 전원과 30판씩 대결 → 상대별 승패표와 필드 승률
+logs/tools/cup_sim.py      정책 A 대 B를 대회 방식으로 N판 (진영 교대, 대회가 쓰지 않는 시드)
+logs/tools/rr_pair.py, rr_run.sh   라운드로빈(모든 쌍 대결)
+logs/tools/meta.py         라운드로빈 결과로 주간 컵을 몬테카를로 시뮬레이션 → 우승 확률
+logs/tools/strip.py        상대 ONNX에서 정책 신경망만 추출 (lookup table 제거)
 setup.sh                   작업 환경 구성
 ```
 
@@ -124,11 +132,43 @@ TUG_POOL=reference uv run python rl/myppo.py --run-name ref_s1                  
 환경, 네트워크(actor 61→512→256→128→14, ELU, N3-400에서 warm start; critic은 privileged 관측), 하이퍼파라미터는 rsl_rl 설정과 같아서 rsl_rl PPO와 같은 조건에서 비교할 수 있습니다.
 로그는 `logs/myppo/`에 쌓이고, `--save-every`(기본 100)마다 ONNX가 export됩니다.
 
-### 3. 학습한 정책의 rating 측정
+### 3. 평가
 
 ```bash
-uv run --group workshop arena score policy.onnx --event tug-of-war    # 기준 오리 상대 rating (cm)
+uv run --group workshop arena score policy.onnx --event tug-of-war    # 공식 rating: 기준 상대와 5판, 줄 가운데를 당긴 거리 평균 (cm)
+logs/tools/eval_field3.sh policy.onnx logs/field3/mine 30               # 필드 승률: 컵 3 참가자 전원과 30판씩 (CPU)
+uv run python logs/tools/cup_sim.py A.onnx B.onnx --bouts 100 --salt x  # 1:1 대결
+logs/tools/watch_eval.sh logs/rsl_rl/tug_of_war/<run> mytag 300        # 학습 중 체크포인트를 차례로 평가 → logs/field3/mytag.summary
+logs/tools/rr_run.sh logs/rr 30 8 a.onnx b.onnx c.onnx                  # 라운드로빈 (30판씩, 8개 병렬)
+uv run python logs/tools/meta.py logs/rr entrants.txt --sims 20000      # 가상 컵 우승 확률
 ```
+
+- 필드 승률 = 승 ÷ (승 + 패). 무승부는 빼고, 진영은 판마다 바꿉니다.
+- `eval_field3.sh`는 `logs/rivals/cup3/`의 참가자 ONNX가 있어야 합니다(아래 "다른 참가자 정책에 관하여").
+- `watch_eval.sh`의 summary 한 줄 형식: `체크포인트 rating <cm> | total <승>/<승+패> | worst: 가장 어려운 상대 5명`
+
+### 4. 실험 E1~E4 재현
+
+보고서의 통제 실험은 컵 3 제출 코드보다 하루 앞선 커밋 `7aab0ad`(2026-11-17)에서 돌렸습니다.
+그 시점의 상대 풀은 **33개(기준 상대 1 + N3-400 1 + 컵 3 참가자 네트워크 31), 기본 가중치 wᵢ가 모두 1**입니다. 그래서 `uniform`은 33개를 같은 확률로 뽑습니다.
+컵 3 제출 코드(`e5610f7`)의 기본 풀은 그 뒤 P5·P6에서 바꾼 풀(상대 추가, juicenv 가중치 6)이라 실험과 다릅니다. 실험을 재현할 때는 반드시 실험 시점 코드를 쓰세요.
+
+```bash
+./setup.sh --experiments          # ./workspace-exp 에 7aab0ad 시점 코드
+cd workspace-exp
+logs/tools/run_experiments.sh 0   # GPU 0에서 21회 학습 (1회 약 45분) + 체크포인트 0/100/200/300 평가
+```
+
+| 실험 | 비교 | 학습 명령 (시드 s = 1, 2, 3) |
+|---|---|---|
+| E1 | 상대 선택: reference / uniform / PFSP (rsl_rl PPO) | `TUG_POOL=<reference\|uniform\|pfsp> uv run train Mjlab-TugOfWar-MicroDuck --env.scene.num-envs 4096 --agent.max-iterations 301 --agent.save-interval 100 --agent.seed s --agent.run-name E1_<ref\|uni\|pfsp>_ss` |
+| E2 | 직접 구현 PPO vs rsl_rl PPO (PFSP) | `uv run python rl/myppo.py --run-name myppo_pfsp_ss --seed s --iters 300` 와 E1의 pfsp |
+| E3 | 초기 lr 1e-4 / 1e-3 / 1e-2 (직접 구현 PPO) | 위 명령에 `--lr 1e-4` 또는 `--lr 1e-2` (1e-3은 E2의 실행) |
+| E4 | PPO vs A2C (직접 구현, lr 1e-3) | 위 명령에 `--algo a2c` (PPO는 E2의 실행) |
+
+- 모든 실행은 N3-400에서 warm start합니다.
+- 결과는 `logs/field3/<실행 이름>.summary`(rating, 필드 승률)와 TensorBoard 로그(`logs/rsl_rl/`, `logs/myppo/`)에 쌓입니다.
+- 보고서의 표는 시드 3개의 iteration 300 값의 평균과 95% 신뢰구간이고, 조건 간 비교는 Welch t 검정입니다.
 
 ## 다른 참가자 정책에 관하여
 
@@ -146,5 +186,14 @@ uv run --group workshop arena score policy.onnx --event tug-of-war    # 기준 �
 | Tug of War 환경 · 기본 보상 · 학습 템플릿 | 보상 설계 (`rewards.py`) |
 | 기준 오리 정책(`reference.onnx`) | PPO / A2C 직접 구현 (`rl/myppo.py`) |
 | `uv run train`(rsl_rl PPO) | 학습 단계별 설정 (`scripts/`) |
+| `arena score`(공식 rating) | 필드 평가 · 1:1 대결 · 가상 컵 도구 (`logs/tools/`) |
 
 patch의 기준 커밋은 `5cee942`이고, 수정분은 컵 3 제출 시점의 커밋 `e5610f7`(2026-11-18)까지입니다. P10은 이 코드에서 lr과 목표 KL만 명령줄로 바꿔 학습했습니다.
+
+## 팀원 및 기여
+
+| 이름 | 기여 |
+|---|---|
+| 김선아 | 분석: 시드별 필드 승률과 95% 신뢰구간 계산, 결과 시각화, 조건별 성능 해석 |
+| 이상민 | 설계: 최적화 목표 정의, 보상 함수와 상대 선택·알고리즘·학습률 비교 실험 설계 |
+| 하세인 | 구현: PyTorch PPO·A2C 구현, 상대 풀 샘플링 연동, 학습·평가 코드 구축 |
