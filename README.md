@@ -5,6 +5,9 @@
 
 > **학습된 모델:** https://huggingface.co/SSH111111/microduck-tug-p10 (컵 3 우승, P10-1840)
 > 다운로드 방법과 파일 설명은 [아래](#학습된-모델-다운로드-hugging-face)에 있습니다.
+>
+> **보고서(PPT, 35쪽):** [report/Microduck_강화학습_프로젝트_보고서.pptx](report/Microduck_강화학습_프로젝트_보고서.pptx)
+> GitHub는 PPT 미리보기를 지원하지 않습니다. 링크에서 **Download raw file**로 내려받아 여세요.
 
 Pollen Robotics의 [Microduck Arena](https://github.com/pollen-robotics/microduck-challenges) **Tug of War** 종목에 출전하기 위해 강화학습으로 정책을 학습한 프로젝트입니다.
 작은 이족 로봇 두 대를 줄로 잇고, 상대를 구덩이로 끌어당기면 이깁니다.
@@ -56,19 +59,20 @@ uv run --group workshop arena score p10.onnx --event tug-of-war
 - 학습 풀의 어떤 네트워크와도 가중치가 다를 것
 - P10의 복제본이 아닐 것
 
-| 상대 | 정책 | 판 수 | P10 승–패 | 승률 |
-|---|---|---|---|---|
-| DenRakEiw | songkran-duck 3개 버전 | 300 | 300–0 | 100% |
-| tdesc | tug_full1 | 100 | 98–0 (무 2) | 100% |
-| alexhegit | – | 100 | 96–4 | 96% |
-| azukiq | titan-v3 | 100 | 81–19 | 81% |
-| GinDuck | Tug Norris (P10을 이어 학습한 것으로 추정) | 100 | 17–83 | 17% |
-| suraj-phanindra | tug-hc9 | 100 | 2–98 | 2% |
-| (참고) 2026-11-17~19 새 제출 21개 | 가중치 중복 검사 없이 30판씩 | 630 | 630–0 | 100% |
+| 상대 | 정책 | 출전 컵 | 판 수 | P10 승–패 | 승률 |
+|---|---|---|---|---|---|
+| DenRakEiw | songkran-duck 3개 버전 | 4, 5 | 300 | 300–0 | 100% |
+| tdesc | tug_full1 | 4, 5 | 100 | 98–0 (무 2) | 100% |
+| alexhegit | tug-rocm | 5 | 100 | 96–4 | 96% |
+| azukiq | titan-v3 | 3, 4, 5 | 100 | 81–19 | 81% |
+| GinDuck | Tug Norris (P10을 이어 학습한 것으로 추정) | 4 | 100 | 17–83 | 17% |
+| suraj-phanindra | tug-hc10-aifund | 4, 5 | 100 | 2–98 | 2% |
+| (참고) 2026-11-17~19 새 제출 21개 | 가중치 중복 검사 없이 30판씩 | – | 630 | 630–0 | 100% |
 
 - **평균:** 상대 6명 평균 승률은 **66%**(판 기준 74.4%)입니다. 학습 풀과 겹치는 필드에서의 91.9%보다 크게 낮습니다.
 - **크게 진 두 상대:** 4명에게는 81~100%로 이겼지만, 2명에게는 크게 졌습니다. 둘 다 P10이 공개된 뒤에 나온 정책입니다. GinDuck은 이전 버전이 P10의 복제본이었고, 이번 버전은 P10을 바탕으로 이어 학습한 것으로 보입니다.
 - **중복 처리:** GinDuck이 다른 파일로 두 번 낸 정책은 결과가 똑같아 하나로 셌습니다.
+- **출전 컵:** Arena 공식 컵 기록(컵 3·4·5 출전자 목록)의 run ID와 대조했습니다. DenRakEiw의 11-20 버전과 GinDuck의 12-01 버전은 컵에 나가지 않은 리더보드 버전이고, GinDuck의 컵 5 출전작은 평가하지 못했습니다.
 
 재현 명령 (상대 ONNX는 리더보드에서 내려받아야 합니다):
 
@@ -97,6 +101,7 @@ logs/tools/cup_sim.py      정책 A 대 B를 대회 방식으로 N판 (진영 �
 logs/tools/rr_pair.py, rr_run.sh   라운드로빈(모든 쌍 대결)
 logs/tools/meta.py         라운드로빈 결과로 주간 컵을 몬테카를로 시뮬레이션 → 우승 확률
 logs/tools/strip.py        상대 ONNX에서 정책 신경망만 추출 (lookup table 제거)
+report/Microduck_강화학습_프로젝트_보고서.pptx   프로젝트 보고서 (발표 자료)
 setup.sh                   작업 환경 구성
 ```
 
